@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Google Drive Document Summarizer</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
+  </head>
+  <body>
+    <div class="container">
+      <div class="header-with-logout">
+        <div>
+          <h1>Google Drive Document Summarizer</h1>
+          <p class="subtitle">Summarize PDF, DOCX, and TXT files from a Google Drive folder.</p>
+        </div>
+        <a href="{{ url_for('logout') }}" class="btn-logout">Logout</a>
+      </div>
+
+      <form method="post" class="card">
+        <label for="folder_id">Google Drive Folder ID</label>
+        <input id="folder_id" name="folder_id" type="text" value="{{ folder_id }}" placeholder="Enter Drive folder ID" required />
+        <button type="submit">Fetch & Summarize</button>
+      </form>
+
+      {% if error %}
+      <div class="error">{{ error }}</div>
+      {% endif %}
+
+      {% if results %}
+      <div class="actions">
+        <span>Generated at: {{ generated_at }}</span>
+        <a class="btn-link" href="{{ url_for('download_csv') }}">Download CSV Report</a>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>File Name</th>
+              <th>Type</th>
+              <th>Links</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for item in results %}
+            <tr>
+              <td>{{ item.name }}</td>
+              <td>{{ item.mime_type }}</td>
+              <td>
+                {% if item.drive_link %}
+                  <a href="{{ item.drive_link }}" target="_blank" rel="noopener noreferrer">Drive</a>
+                {% endif %}
+                <a href="{{ item.local_link }}" target="_blank" rel="noopener noreferrer">Local</a>
+              </td>
+              <td>{{ item.summary }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div>
+  </body>
+</html>
