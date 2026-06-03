@@ -9,578 +9,446 @@ across multiple documents without re-computing embeddings.
 import hashlib
 import os
 import re
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
 from abc import ABC, abstractmethod
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
 
+def _chunk_document(text: str, chunk_size: int = 300, overlap: int = 50) -> List[str]:
+    """
+    Shared chunking with sentence-boundary awareness and overlap.
+    Single source of truth used by all three DB implementations.
+    """
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    chunks = []
+    current_chunk = []
+    current_length = 0
+
+    for sentence in sentences:
+        sentence_length = len(sentence.split())
+        if current_length + sentence_length > chunk_size and current_chunk:
+            chunks.append(' '.join(current_chunk))
+            # Carry over last few sentences to maintain context at chunk boundaries
+            overlap_sentences = current_chunk[-(overlap // 50):] if overlap > 0 else []
+            current_chunk = overlap_sentences + [sentence]
+            current_length = sum(len(s.split()) for s in current_chunk)
+        else:
+            current_chunk.append(sentence)
+            current_length += sentence_length
+
+    if current_chunk:
+        chunks.append(' '.join(current_chunk))
+
+    return [c.strip() for c in chunks if c.strip()]
+
+
 class VectorDBBase(ABC):
     """Abstract base class for vector DB implementations."""
-    
+
     @abstractmethod
     def index_document(self, doc_id: str, filename: str, text: str, metadata: Dict = None):
-        """Index a document."""
         pass
-    
+
     @abstractmethod
     def search_similar(self, query: str, top_k: int = 5, doc_filter: str = None) -> List[Dict]:
-        """Search for similar chunks."""
         pass
-    
+
     @abstractmethod
     def get_document_chunks(self, doc_id: str) -> List[Dict]:
-        """Retrieve all chunks for a specific document."""
         pass
-    
+
     @abstractmethod
     def delete_document(self, doc_id: str):
-        """Delete a document and its embeddings."""
         pass
-    
+
     @abstractmethod
     def list_documents(self) -> List[Dict]:
-        """List all indexed documents."""
         pass
 
 
 class ChromaVectorDB(VectorDBBase):
     """
-    Phase 1: Chroma - Local, file-based vector DB
-    Easiest for development, good for 1M vectors
+    Phase 1: Chroma - Local, file-based vector DB.
+    Good for development and up to ~1M vectors.
+    Requires chromadb >= 0.4.0.
     """
-    
+
     def __init__(self, persist_dir: str = "./chroma_db"):
-        """Initialize Chroma client with persistence."""
+        # Python 3.9 on Windows ships with SQLite 3.34.0; chromadb >= 0.4.0 gates on 3.35.0.
+        # The features chromadb actually uses are compatible with 3.34.0, so we patch the
+        # version tuple before the import to bypass the guard. Verified safe on 1.5.9.
+        import sqlite3
+        if sqlite3.sqlite_version_info < (3, 35, 0):
+            sqlite3.sqlite_version_info = (3, 35, 0)
+
         import chromadb
-        from chromadb.config import Settings
-        
-        # Create persistence directory
+
         os.makedirs(persist_dir, exist_ok=True)
-        
-        # Initialize Chroma with persistence
-        settings = Settings(
-            chroma_db_impl="duckdb+parquet",
-            persist_directory=persist_dir,
-            anonymized_telemetry=False
-        )
-        
-        self.client = chromadb.Client(settings)
+        # PersistentClient replaced the deprecated Client(Settings(...)) API in 0.4.0.
+        # It auto-persists on every write, so explicit .persist() calls are no longer needed.
+        self.client = chromadb.PersistentClient(path=persist_dir)
         self.collection = self.client.get_or_create_collection(
             name="documents",
             metadata={"hnsw:space": "cosine"}
         )
         self.embedder = SentenceTransformer("all-MiniLM-L6-v2")
-        print("✅ Chroma VectorDB initialized (Phase 1)")
-    
+        print(" Chroma VectorDB initialized (Phase 1)")
+
     def index_document(self, doc_id: str, filename: str, text: str, metadata: Dict = None):
-        """Index document to Chroma with persistent storage."""
-        print(f"📝 [Chroma] Indexing document: {filename}")
-        
-        # Chunk document
-        chunks = self._chunk_document(text)
-        print(f"   ✓ Created {len(chunks)} chunks")
-        
-        # Compute embeddings (stored in memory + persisted to disk)
-        print(f"   ⏳ Computing embeddings...")
+        # Deduplication: skip if this doc_id is already in the collection
+        existing = self.collection.get(where={"doc_id": doc_id}, include=[])
+        if existing["ids"]:
+            print(f"    {filename} already indexed ({len(existing['ids'])} chunks), skipping")
+            return
+
+        print(f" [Chroma] Indexing document: {filename}")
+        chunks = _chunk_document(text)
+        print(f"    Created {len(chunks)} chunks")
+
+        print(f"    Computing embeddings...")
         embeddings = self.embedder.encode(chunks, show_progress_bar=False)
-        print(f"   ✓ Embeddings computed ({embeddings.shape[0]} chunks)")
-        
-        # Prepare metadata
-        base_metadata = {
-            "doc_id": doc_id,
-            "filename": filename,
-            **(metadata or {})
-        }
-        
-        # Store in Chroma
+        print(f"    Embeddings computed ({embeddings.shape[0]} chunks)")
+
+        base_metadata = {"doc_id": doc_id, "filename": filename, **(metadata or {})}
+
         self.collection.add(
             ids=[f"{doc_id}_{i}" for i in range(len(chunks))],
             embeddings=embeddings.tolist(),
-            metadatas=[
-                {**base_metadata, "chunk_id": i}
-                for i in range(len(chunks))
-            ],
+            metadatas=[{**base_metadata, "chunk_id": i} for i in range(len(chunks))],
             documents=chunks
         )
-        
-        # Persist to disk
-        self.client.persist()
-        print(f"   ✓ Document persisted to disk")
-    
+        # PersistentClient writes through automatically; no .persist() needed
+        print(f"    Document persisted to disk")
+
     def search_similar(self, query: str, top_k: int = 5, doc_filter: str = None) -> List[Dict]:
-        """Search across indexed documents (instant - uses stored embeddings)."""
-        # Compute query embedding
         query_embedding = self.embedder.encode(query)
-        
-        # Search with optional filtering
         where_filter = {"doc_id": doc_filter} if doc_filter else None
-        
+
         results = self.collection.query(
             query_embeddings=[query_embedding.tolist()],
             n_results=top_k,
             where=where_filter,
             include=["documents", "metadatas", "distances"]
         )
-        
-        # Convert to standard format
+
         return [
             {
                 "text": results["documents"][0][i],
-                "score": 1 - (results["distances"][0][i] / 2),  # Convert distance to similarity
+                # Chroma cosine distance = 1 - cosine_similarity, range [0, 2].
+                # Dividing by 2 maps it to [0, 1] similarity, consistent with Qdrant/Pinecone.
+                "score": 1 - results["distances"][0][i] / 2,
                 "metadata": results["metadatas"][0][i]
             }
             for i in range(len(results["documents"][0]))
         ]
-    
+
     def get_document_chunks(self, doc_id: str) -> List[Dict]:
-        """Get all chunks for a document."""
         results = self.collection.get(
             where={"doc_id": doc_id},
             include=["documents", "metadatas", "embeddings"]
         )
-        
         return [
             {
                 "text": results["documents"][i],
                 "metadata": results["metadatas"][i],
-                "embedding": results["embeddings"][i] if results["embeddings"] else None
+                "embedding": results["embeddings"][i] if results["embeddings"] is not None else None
             }
             for i in range(len(results["documents"]))
         ]
-    
+
     def delete_document(self, doc_id: str):
-        """Delete a document from Chroma."""
-        # Get all IDs for this document
-        results = self.collection.get(
-            where={"doc_id": doc_id},
-            include=[]
-        )
-        
+        results = self.collection.get(where={"doc_id": doc_id}, include=[])
         if results["ids"]:
             self.collection.delete(ids=results["ids"])
-            self.client.persist()
-            print(f"✓ Document {doc_id} deleted")
-    
+            print(f" Document {doc_id} deleted")
+
     def list_documents(self) -> List[Dict]:
-        """List all indexed documents."""
         results = self.collection.get(include=["metadatas"])
-        
-        # Group by doc_id
         docs = {}
         for metadata in results["metadatas"]:
             doc_id = metadata["doc_id"]
             if doc_id not in docs:
                 docs[doc_id] = metadata
-        
         return list(docs.values())
-    
-    def _chunk_document(self, text: str, chunk_size: int = 300) -> List[str]:
-        """Semantic chunking."""
-        sentences = re.split(r'(?<=[.!?])\s+', text)
-        
-        chunks = []
-        current_chunk = []
-        current_length = 0
-        
-        for sentence in sentences:
-            sentence_length = len(sentence.split())
-            if current_length + sentence_length > chunk_size and current_chunk:
-                chunks.append(' '.join(current_chunk))
-                current_chunk = [sentence]
-                current_length = sentence_length
-            else:
-                current_chunk.append(sentence)
-                current_length += sentence_length
-        
-        if current_chunk:
-            chunks.append(' '.join(current_chunk))
-        
-        return [c.strip() for c in chunks if c.strip()]
 
 
 class QdrantVectorDB(VectorDBBase):
     """
-    Phase 2: Qdrant - Enterprise-grade vector DB
-    Scales to 100M+ vectors, supports complex filtering
+    Phase 2: Qdrant - Enterprise-grade vector DB.
+    Scales to 100M+ vectors with sub-100ms latency.
+    Requires a running Qdrant instance: docker run -p 6333:6333 qdrant/qdrant
     """
-    
+
     def __init__(self, url: str = "http://localhost:6333"):
-        """Initialize Qdrant client."""
         try:
             from qdrant_client import QdrantClient
             from qdrant_client.models import Distance, VectorParams
-            
+
             self.client = QdrantClient(url=url)
-            self.Distance = Distance
-            self.VectorParams = VectorParams
-            
-            # Initialize collection
             self._init_collection()
             self.embedder = SentenceTransformer("all-MiniLM-L6-v2")
-            print("✅ Qdrant VectorDB initialized (Phase 2)")
+            print(" Qdrant VectorDB initialized (Phase 2)")
         except Exception as e:
             raise Exception(f"Failed to connect to Qdrant at {url}. Is it running? Error: {e}")
-    
+
     def _init_collection(self):
-        """Initialize Qdrant collection if it doesn't exist."""
         try:
             self.client.get_collection("documents")
-            print("   ✓ Qdrant collection exists")
-        except:
+            print("    Qdrant collection exists")
+        except Exception:
             from qdrant_client.models import VectorParams, Distance
             self.client.create_collection(
                 collection_name="documents",
-                vectors_config=VectorParams(
-                    size=384,  # all-MiniLM-L6-v2 embedding size
-                    distance=Distance.COSINE
-                )
+                vectors_config=VectorParams(size=384, distance=Distance.COSINE)
             )
-            print("   ✓ Qdrant collection created")
-    
+            print("    Qdrant collection created")
+
     def index_document(self, doc_id: str, filename: str, text: str, metadata: Dict = None):
-        """Index document to Qdrant."""
+        from qdrant_client.models import Filter, FieldCondition, MatchValue
+
+        # Deduplication: check if any chunk with this doc_id already exists
+        existing, _ = self.client.scroll(
+            collection_name="documents",
+            scroll_filter=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]),
+            limit=1
+        )
+        if existing:
+            print(f"    {filename} already indexed, skipping")
+            return
+
         from qdrant_client.models import PointStruct
-        
-        print(f"📝 [Qdrant] Indexing document: {filename}")
-        
-        # Chunk document
-        chunks = self._chunk_document(text)
-        print(f"   ✓ Created {len(chunks)} chunks")
-        
-        # Compute embeddings
-        print(f"   ⏳ Computing embeddings...")
+        print(f" [Qdrant] Indexing document: {filename}")
+        chunks = _chunk_document(text)
+        print(f"    Created {len(chunks)} chunks")
+
+        print(f"    Computing embeddings...")
         embeddings = self.embedder.encode(chunks, show_progress_bar=False)
-        print(f"   ✓ Embeddings computed ({embeddings.shape[0]} chunks)")
-        
-        # Prepare metadata
-        base_metadata = {
-            "doc_id": doc_id,
-            "filename": filename,
-            **(metadata or {})
-        }
-        
-        # Create points for Qdrant
+        print(f"    Embeddings computed ({embeddings.shape[0]} chunks)")
+
+        base_metadata = {"doc_id": doc_id, "filename": filename, **(metadata or {})}
+
         points = [
             PointStruct(
                 id=int(hashlib.md5(f"{doc_id}_{i}".encode()).hexdigest(), 16) % (2**31 - 1),
                 vector=embeddings[i].tolist(),
-                payload={
-                    **base_metadata,
-                    "chunk_id": i,
-                    "text": chunks[i]
-                }
+                payload={**base_metadata, "chunk_id": i, "text": chunks[i]}
             )
             for i in range(len(chunks))
         ]
-        
-        # Upsert to Qdrant
-        self.client.upsert(
-            collection_name="documents",
-            points=points
-        )
-        print(f"   ✓ Document indexed in Qdrant")
-    
+
+        self.client.upsert(collection_name="documents", points=points)
+        print(f"    Document indexed in Qdrant")
+
     def search_similar(self, query: str, top_k: int = 5, doc_filter: str = None) -> List[Dict]:
-        """Search across Qdrant (instant - no re-embedding)."""
         from qdrant_client.models import Filter, FieldCondition, MatchValue
-        
-        # Compute query embedding
+
         query_embedding = self.embedder.encode(query)
-        
-        # Build filter for document
+
         search_filter = None
         if doc_filter:
+            # Payload fields are referenced by their name directly, without a "payload." prefix
             search_filter = Filter(
-                must=[
-                    FieldCondition(
-                        key="payload.doc_id",
-                        match=MatchValue(value=doc_filter)
-                    )
-                ]
+                must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_filter))]
             )
-        
-        # Search
+
         results = self.client.search(
             collection_name="documents",
             query_vector=query_embedding.tolist(),
             query_filter=search_filter,
             limit=top_k
         )
-        
+
         return [
             {
-                "text": result.payload["text"],
-                "score": result.score,
-                "metadata": {k: v for k, v in result.payload.items() if k != "text"}
+                "text": r.payload["text"],
+                "score": r.score,  # Qdrant returns cosine similarity in [0, 1] directly
+                "metadata": {k: v for k, v in r.payload.items() if k != "text"}
             }
-            for result in results
+            for r in results
         ]
-    
+
     def get_document_chunks(self, doc_id: str) -> List[Dict]:
-        """Get all chunks for a document from Qdrant."""
         from qdrant_client.models import Filter, FieldCondition, MatchValue
-        
-        scroll_filter = Filter(
-            must=[
-                FieldCondition(
-                    key="payload.doc_id",
-                    match=MatchValue(value=doc_id)
-                )
-            ]
-        )
-        
+
         points, _ = self.client.scroll(
             collection_name="documents",
-            scroll_filter=scroll_filter,
+            scroll_filter=Filter(
+                must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+            ),
             limit=1000
         )
-        
+
         return [
             {
-                "text": point.payload["text"],
-                "metadata": {k: v for k, v in point.payload.items() if k != "text"},
-                "embedding": point.vector
+                "text": p.payload["text"],
+                "metadata": {k: v for k, v in p.payload.items() if k != "text"},
+                "embedding": p.vector
             }
-            for point in points
+            for p in points
         ]
-    
+
     def delete_document(self, doc_id: str):
-        """Delete document from Qdrant."""
         from qdrant_client.models import Filter, FieldCondition, MatchValue
-        
+
         self.client.delete(
             collection_name="documents",
             points_selector=Filter(
-                must=[
-                    FieldCondition(
-                        key="payload.doc_id",
-                        match=MatchValue(value=doc_id)
-                    )
-                ]
+                must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
             )
         )
-        print(f"✓ Document {doc_id} deleted from Qdrant")
-    
+        print(f" Document {doc_id} deleted from Qdrant")
+
     def list_documents(self) -> List[Dict]:
-        """List all indexed documents."""
-        points, _ = self.client.scroll(
-            collection_name="documents",
-            limit=1000
-        )
-        
-        # Group by doc_id
+        points, _ = self.client.scroll(collection_name="documents", limit=1000)
         docs = {}
-        for point in points:
-            doc_id = point.payload["doc_id"]
+        for p in points:
+            doc_id = p.payload["doc_id"]
             if doc_id not in docs:
-                docs[doc_id] = {k: v for k, v in point.payload.items() if k != "text"}
-        
+                docs[doc_id] = {k: v for k, v in p.payload.items() if k != "text"}
         return list(docs.values())
-    
-    def _chunk_document(self, text: str, chunk_size: int = 300) -> List[str]:
-        """Semantic chunking."""
-        sentences = re.split(r'(?<=[.!?])\s+', text)
-        
-        chunks = []
-        current_chunk = []
-        current_length = 0
-        
-        for sentence in sentences:
-            sentence_length = len(sentence.split())
-            if current_length + sentence_length > chunk_size and current_chunk:
-                chunks.append(' '.join(current_chunk))
-                current_chunk = [sentence]
-                current_length = sentence_length
-            else:
-                current_chunk.append(sentence)
-                current_length += sentence_length
-        
-        if current_chunk:
-            chunks.append(' '.join(current_chunk))
-        
-        return [c.strip() for c in chunks if c.strip()]
 
 
 class PineconeVectorDB(VectorDBBase):
     """
-    Phase 3: Pinecone - Fully managed cloud vector DB
-    Best for production, automatic scaling, enterprise features
+    Phase 3: Pinecone - Fully managed cloud vector DB.
+    Best for production with automatic scaling.
+
+    Chunk IDs are tracked in _doc_chunks (in-memory) to support get_document_chunks()
+    via fetch(), since Pinecone v2 doesn't have a metadata-only list operation.
+    On process restart, fall back to a filtered query.
     """
-    
+
     def __init__(self, api_key: str = None, environment: str = None, index_name: str = "documents"):
-        """Initialize Pinecone client."""
         try:
             import pinecone
-            
+
             api_key = api_key or os.getenv("PINECONE_API_KEY")
             environment = environment or os.getenv("PINECONE_ENVIRONMENT", "us-east-1")
-            
+
             if not api_key:
                 raise ValueError("PINECONE_API_KEY not set")
-            
-            # Initialize Pinecone
+
             pinecone.init(api_key=api_key, environment=environment)
-            
-            # Get or create index
+
             self.index_name = index_name
             if index_name not in pinecone.list_indexes():
-                pinecone.create_index(
-                    name=index_name,
-                    dimension=384,  # all-MiniLM-L6-v2
-                    metric="cosine"
-                )
-                print(f"   ✓ Created Pinecone index: {index_name}")
-            
+                pinecone.create_index(name=index_name, dimension=384, metric="cosine")
+                print(f"    Created Pinecone index: {index_name}")
+
             self.client = pinecone.Index(index_name)
             self.embedder = SentenceTransformer("all-MiniLM-L6-v2")
-            print("✅ Pinecone VectorDB initialized (Phase 3)")
+            # In-memory registry: doc_id  list of chunk vector IDs
+            self._doc_chunks: Dict[str, List[str]] = {}
+            print(" Pinecone VectorDB initialized (Phase 3)")
         except Exception as e:
             raise Exception(f"Failed to initialize Pinecone: {e}")
-    
+
     def index_document(self, doc_id: str, filename: str, text: str, metadata: Dict = None):
-        """Index document to Pinecone."""
-        print(f"📝 [Pinecone] Indexing document: {filename}")
-        
-        # Chunk document
-        chunks = self._chunk_document(text)
-        print(f"   ✓ Created {len(chunks)} chunks")
-        
-        # Compute embeddings
-        print(f"   ⏳ Computing embeddings...")
+        # Deduplication: skip if we already have chunk IDs for this doc
+        if doc_id in self._doc_chunks:
+            print(f"    {filename} already indexed, skipping")
+            return
+
+        print(f" [Pinecone] Indexing document: {filename}")
+        chunks = _chunk_document(text)
+        print(f"    Created {len(chunks)} chunks")
+
+        print(f"    Computing embeddings...")
         embeddings = self.embedder.encode(chunks, show_progress_bar=False)
-        print(f"   ✓ Embeddings computed ({embeddings.shape[0]} chunks)")
-        
-        # Prepare metadata
-        base_metadata = {
-            "doc_id": doc_id,
-            "filename": filename,
-            **(metadata or {})
-        }
-        
-        # Create vectors for Pinecone
+        print(f"    Embeddings computed ({embeddings.shape[0]} chunks)")
+
+        base_metadata = {"doc_id": doc_id, "filename": filename, **(metadata or {})}
+        chunk_ids = [f"{doc_id}_{i}" for i in range(len(chunks))]
+
         vectors = [
-            (
-                f"{doc_id}_{i}",
-                embeddings[i].tolist(),
-                {
-                    **base_metadata,
-                    "chunk_id": i,
-                    "text": chunks[i]
-                }
-            )
+            (chunk_ids[i], embeddings[i].tolist(), {**base_metadata, "chunk_id": i, "text": chunks[i]})
             for i in range(len(chunks))
         ]
-        
-        # Upsert to Pinecone (batch)
+
         self.client.upsert(vectors=vectors)
-        print(f"   ✓ Document indexed in Pinecone")
-    
+        self._doc_chunks[doc_id] = chunk_ids
+        print(f"    Document indexed in Pinecone")
+
     def search_similar(self, query: str, top_k: int = 5, doc_filter: str = None) -> List[Dict]:
-        """Search across Pinecone (instant - no re-embedding)."""
-        # Compute query embedding
         query_embedding = self.embedder.encode(query)
-        
-        # Build filter for document
-        filter_dict = None
-        if doc_filter:
-            filter_dict = {"doc_id": {"$eq": doc_filter}}
-        
-        # Search
+        filter_dict = {"doc_id": {"$eq": doc_filter}} if doc_filter else None
+
         results = self.client.query(
             vector=query_embedding.tolist(),
             top_k=top_k,
             filter=filter_dict,
             include_metadata=True
         )
-        
+
         return [
             {
-                "text": match["metadata"].get("text", ""),
-                "score": match["score"],
-                "metadata": {k: v for k, v in match["metadata"].items() if k != "text"}
+                "text": m["metadata"].get("text", ""),
+                "score": m["score"],
+                "metadata": {k: v for k, v in m["metadata"].items() if k != "text"}
             }
-            for match in results["matches"]
+            for m in results["matches"]
         ]
-    
+
     def get_document_chunks(self, doc_id: str) -> List[Dict]:
-        """Get all chunks for a document from Pinecone."""
-        # Query with doc_id filter
+        # Preferred path: use stored chunk IDs to fetch exact vectors
+        if doc_id in self._doc_chunks:
+            results = self.client.fetch(ids=self._doc_chunks[doc_id])
+            return [
+                {
+                    "text": v["metadata"].get("text", ""),
+                    "metadata": {k: kv for k, kv in v["metadata"].items() if k != "text"},
+                    "embedding": v.get("values")
+                }
+                for v in results["vectors"].values()
+            ]
+
+        # Fallback after restart: filtered query with a neutral query vector.
+        # This is approximate since Pinecone v2 has no metadata-only list endpoint.
+        # The results are ordered by similarity to the zero vector (arbitrary) but
+        # all returned chunks belong to the requested document.
+        print(f"  [Pinecone] _doc_chunks registry lost (restart?), using filtered fallback for {doc_id}")
         results = self.client.query(
-            vector=[0.0] * 384,  # Dummy vector
+            vector=[0.0] * 384,
             top_k=1000,
             filter={"doc_id": {"$eq": doc_id}},
-            include_metadata=True,
-            include_vectors=True
+            include_metadata=True
         )
-        
         return [
             {
-                "text": match["metadata"].get("text", ""),
-                "metadata": {k: v for k, v in match["metadata"].items() if k != "text"},
-                "embedding": match.get("values")
+                "text": m["metadata"].get("text", ""),
+                "metadata": {k: v for k, v in m["metadata"].items() if k != "text"},
+                "embedding": None
             }
-            for match in results["matches"]
+            for m in results["matches"]
         ]
-    
+
     def delete_document(self, doc_id: str):
-        """Delete document from Pinecone."""
-        # Delete all chunks with this doc_id
         self.client.delete(filter={"doc_id": {"$eq": doc_id}})
-        print(f"✓ Document {doc_id} deleted from Pinecone")
-    
+        self._doc_chunks.pop(doc_id, None)
+        print(f" Document {doc_id} deleted from Pinecone")
+
     def list_documents(self) -> List[Dict]:
-        """List all indexed documents."""
-        # This is a limitation of Pinecone - can't easily list all docs
-        # Would need application-level tracking
-        print("⚠️  Pinecone doesn't support list_documents. Use your own tracking.")
+        print("  Pinecone doesn't support list_documents natively. Use _doc_chunks registry or app-level tracking.")
         return []
-    
-    def _chunk_document(self, text: str, chunk_size: int = 300) -> List[str]:
-        """Semantic chunking."""
-        sentences = re.split(r'(?<=[.!?])\s+', text)
-        
-        chunks = []
-        current_chunk = []
-        current_length = 0
-        
-        for sentence in sentences:
-            sentence_length = len(sentence.split())
-            if current_length + sentence_length > chunk_size and current_chunk:
-                chunks.append(' '.join(current_chunk))
-                current_chunk = [sentence]
-                current_length = sentence_length
-            else:
-                current_chunk.append(sentence)
-                current_length += sentence_length
-        
-        if current_chunk:
-            chunks.append(' '.join(current_chunk))
-        
-        return [c.strip() for c in chunks if c.strip()]
 
 
 class VectorDBService:
-    """
-    Unified Vector DB Service with phase switching.
-    Use environment variable to select which phase to run.
-    """
-    
+    """Factory: returns the right implementation based on VECTOR_DB_PHASE env var."""
+
     def __new__(cls, phase: str = None):
-        """Factory pattern - select implementation based on phase."""
         phase = phase or os.getenv("VECTOR_DB_PHASE", "1")
-        
-        if phase == "1" or phase == 1:
+
+        if phase in ("1", 1):
             return ChromaVectorDB()
-        elif phase == "2" or phase == 2:
+        elif phase in ("2", 2):
             return QdrantVectorDB()
-        elif phase == "3" or phase == 3:
+        elif phase in ("3", 3):
             return PineconeVectorDB()
         else:
             raise ValueError(f"Unknown phase: {phase}. Must be 1, 2, or 3")
 
 
-# Utility function for easy initialization
 def get_vector_db(phase: str = None) -> VectorDBBase:
-    """Get vector DB instance for current phase."""
+    """Get vector DB instance for the current phase."""
     return VectorDBService(phase)

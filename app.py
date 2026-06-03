@@ -35,11 +35,11 @@ ALLOWED_EXTENSIONS = {"pdf", "docx", "txt"}
 
 # Initialize Vector DB (Phase 1 by default)
 VECTOR_DB_PHASE = os.getenv("VECTOR_DB_PHASE", "1")
-print(f"\n🚀 Initializing Vector DB (Phase {VECTOR_DB_PHASE})")
+print(f"\nInitializing Vector DB (Phase {VECTOR_DB_PHASE})")
 try:
     vector_db = VectorDBService(phase=VECTOR_DB_PHASE)
 except Exception as e:
-    print(f"⚠️  Warning: Vector DB initialization failed: {e}")
+    print(f"Warning: Vector DB initialization failed: {e}")
     print(f"   Continuing with in-memory RAG only")
     vector_db = None
 
@@ -84,7 +84,7 @@ def index():
                         )
 
                         document_text = extract_text(local_path)
-                        
+
                         # Use advanced RAG summarizer
                         summary_data = summarizer.summarize_with_rag(
                             text=document_text,
@@ -106,6 +106,24 @@ def index():
                                 "rag_used": summary_data.get("rag_used", False),
                             }
                         )
+
+                        # Auto-index to vector DB so future searches and Q&A work without
+                        # re-uploading. Deduplication inside index_document makes re-runs safe.
+                        if vector_db:
+                            doc_id = hashlib.md5(file_obj["id"].encode()).hexdigest()[:16]
+                            try:
+                                vector_db.index_document(
+                                    doc_id=doc_id,
+                                    filename=file_obj["name"],
+                                    text=document_text,
+                                    metadata={
+                                        "drive_file_id": file_obj["id"],
+                                        "document_type": summary_data.get("document_type", ""),
+                                        "indexed_at": datetime.now().isoformat(),
+                                    }
+                                )
+                            except Exception as index_err:
+                                print(f"⚠️  Warning: Failed to index {file_obj['name']} to vector DB: {index_err}")
 
                     LATEST_RESULTS = results
             except FileNotFoundError:
@@ -249,14 +267,14 @@ def upload_document():
         
         # Extract text from file
         try:
-            text = extract_text(str(file_path))
+            text = extract_text(file_path)
             if not text:
                 return jsonify({"error": "Could not extract text from file"}), 400
         except Exception as e:
             return jsonify({"error": f"Text extraction failed: {str(e)}"}), 400
         
-        # Generate doc_id
-        doc_id = hashlib.md5(f"{filename}_{datetime.now()}".encode()).hexdigest()[:16]
+        # Stable doc_id based on content so re-uploading the same file deduplicates correctly
+        doc_id = hashlib.md5(text.encode()).hexdigest()[:16]
         
         # Index to vector DB
         try:
@@ -414,6 +432,98 @@ def summarize_from_vectordb(doc_id: str):
         
     except Exception as e:
         return jsonify({"error": f"Summarization failed: {str(e)}"}), 500
+
+
+@app.route("/api/ask", methods=["POST"])
+def ask_documents():
+    """
+    Answer a natural language question using RAG over indexed documents.
+
+    Request JSON:
+    {
+        "question": "What are the key findings?",
+        "doc_filter": "optional_doc_id",  // limit search to one document
+        "top_k": 5                         // number of chunks to retrieve (default 5)
+    }
+
+    Returns:
+    {
+        "question": "...",
+        "answer": "...",
+        "sources": [{"filename": "...", "score": 0.9, "excerpt": "..."}],
+        "chunks_used": 5
+    }
+    """
+    try:
+        if not vector_db:
+            return jsonify({"error": "Vector DB not initialized"}), 503
+
+        data = request.get_json()
+        if not data or not data.get("question"):
+            return jsonify({"error": "Missing 'question' field"}), 400
+
+        if not OPENAI_API_KEY:
+            return jsonify({"error": "OPENAI_API_KEY not configured"}), 503
+
+        question = data["question"]
+        doc_filter = data.get("doc_filter")
+        top_k = int(data.get("top_k", 5))
+
+        # Retrieve the most semantically relevant chunks
+        chunks = vector_db.search_similar(query=question, top_k=top_k, doc_filter=doc_filter)
+
+        if not chunks:
+            return jsonify({
+                "error": "No indexed documents found. Process a Drive folder or upload documents via /api/upload first."
+            }), 404
+
+        # Build context with source attribution for each chunk
+        context = "\n\n---\n\n".join([
+            f"[Source: {c['metadata'].get('filename', 'unknown')}]\n{c['text']}"
+            for c in chunks
+        ])
+
+        from openai import OpenAI
+        client = OpenAI(api_key=OPENAI_API_KEY)
+
+        response = client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a helpful assistant answering questions about documents. "
+                        "Use only the provided document excerpts to answer the question. "
+                        "If the answer is not in the excerpts, say so clearly. "
+                        "Cite the source document(s) in your answer."
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": f"Question: {question}\n\nDocument excerpts:\n{context}"
+                }
+            ],
+            temperature=0.2
+        )
+
+        answer = response.choices[0].message.content.strip()
+
+        return jsonify({
+            "question": question,
+            "answer": answer,
+            "sources": [
+                {
+                    "filename": c["metadata"].get("filename", "unknown"),
+                    "score": round(c["score"], 4),
+                    "excerpt": c["text"][:200] + "..." if len(c["text"]) > 200 else c["text"]
+                }
+                for c in chunks
+            ],
+            "chunks_used": len(chunks)
+        }), 200
+
+    except Exception as e:
+        return jsonify({"error": f"Q&A failed: {str(e)}"}), 500
 
 
 if __name__ == "__main__":
