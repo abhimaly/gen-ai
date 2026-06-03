@@ -1,8 +1,11 @@
 import csv
 import io
 import json
+import hashlib
+import os
 from datetime import datetime
 from pathlib import Path
+from werkzeug.utils import secure_filename
 
 from flask import Flask, Response, redirect, render_template, request, send_from_directory, url_for, jsonify
 
@@ -19,11 +22,33 @@ from config import (
 from services.drive_service import authenticate_drive, download_file, list_supported_files
 from services.parser_service import extract_text
 from services.summarizer_service import AdvancedSummarizer
+from services.vector_db_service import VectorDBService
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = FLASK_SECRET_KEY
 
+# Configure file uploads
+UPLOAD_DIR = DOWNLOAD_DIR / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50MB max file size
+ALLOWED_EXTENSIONS = {"pdf", "docx", "txt"}
+
+# Initialize Vector DB (Phase 1 by default)
+VECTOR_DB_PHASE = os.getenv("VECTOR_DB_PHASE", "1")
+print(f"\n🚀 Initializing Vector DB (Phase {VECTOR_DB_PHASE})")
+try:
+    vector_db = VectorDBService(phase=VECTOR_DB_PHASE)
+except Exception as e:
+    print(f"⚠️  Warning: Vector DB initialization failed: {e}")
+    print(f"   Continuing with in-memory RAG only")
+    vector_db = None
+
 LATEST_RESULTS = []
+
+
+def allowed_file(filename):
+    """Check if file extension is allowed."""
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
 
 
 @app.route("/", methods=["GET", "POST"])
@@ -189,6 +214,206 @@ def api_summarize():
         
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/upload", methods=["POST"])
+def upload_document():
+    """
+    Upload and index a document to vector DB.
+    
+    Request: multipart/form-data
+    - file: Document file (pdf, docx, txt)
+    
+    Returns: JSON with doc_id and status
+    """
+    try:
+        if not vector_db:
+            return jsonify({"error": "Vector DB not initialized"}), 503
+        
+        # Check if file is present
+        if "file" not in request.files:
+            return jsonify({"error": "No file provided"}), 400
+        
+        file = request.files["file"]
+        
+        if file.filename == "":
+            return jsonify({"error": "No file selected"}), 400
+        
+        if not allowed_file(file.filename):
+            return jsonify({"error": f"File type not supported. Allowed: {', '.join(ALLOWED_EXTENSIONS)}"}), 400
+        
+        # Save file temporarily
+        filename = secure_filename(file.filename)
+        file_path = UPLOAD_DIR / filename
+        file.save(str(file_path))
+        
+        # Extract text from file
+        try:
+            text = extract_text(str(file_path))
+            if not text:
+                return jsonify({"error": "Could not extract text from file"}), 400
+        except Exception as e:
+            return jsonify({"error": f"Text extraction failed: {str(e)}"}), 400
+        
+        # Generate doc_id
+        doc_id = hashlib.md5(f"{filename}_{datetime.now()}".encode()).hexdigest()[:16]
+        
+        # Index to vector DB
+        try:
+            vector_db.index_document(
+                doc_id=doc_id,
+                filename=filename,
+                text=text,
+                metadata={"uploaded_at": datetime.now().isoformat(), "size": len(text)}
+            )
+        except Exception as e:
+            return jsonify({"error": f"Vector DB indexing failed: {str(e)}"}), 500
+        
+        return jsonify({
+            "status": "success",
+            "doc_id": doc_id,
+            "filename": filename,
+            "chunks": len(text) // 300,  # Approximate
+            "message": "Document indexed successfully"
+        }), 201
+        
+    except Exception as e:
+        return jsonify({"error": f"Upload failed: {str(e)}"}), 500
+
+
+@app.route("/api/search", methods=["POST"])
+def search_documents():
+    """
+    Search across indexed documents using semantic similarity.
+    
+    Request JSON:
+    {
+        "query": "search query",
+        "top_k": 5,
+        "doc_filter": "optional_doc_id"
+    }
+    
+    Returns: JSON with similar chunks
+    """
+    try:
+        if not vector_db:
+            return jsonify({"error": "Vector DB not initialized"}), 503
+        
+        data = request.get_json()
+        
+        if not data or not data.get("query"):
+            return jsonify({"error": "Missing 'query' field"}), 400
+        
+        query = data["query"]
+        top_k = int(data.get("top_k", 5))
+        doc_filter = data.get("doc_filter")
+        
+        # Search
+        results = vector_db.search_similar(
+            query=query,
+            top_k=top_k,
+            doc_filter=doc_filter
+        )
+        
+        return jsonify({
+            "query": query,
+            "results": results,
+            "count": len(results)
+        }), 200
+        
+    except Exception as e:
+        return jsonify({"error": f"Search failed: {str(e)}"}), 500
+
+
+@app.route("/api/documents", methods=["GET"])
+def list_indexed_documents():
+    """List all indexed documents in vector DB."""
+    try:
+        if not vector_db:
+            return jsonify({"error": "Vector DB not initialized"}), 503
+        
+        docs = vector_db.list_documents()
+        
+        return jsonify({
+            "documents": docs,
+            "count": len(docs)
+        }), 200
+        
+    except Exception as e:
+        return jsonify({"error": f"Failed to list documents: {str(e)}"}), 500
+
+
+@app.route("/api/documents/<doc_id>", methods=["DELETE"])
+def delete_document(doc_id: str):
+    """Delete a document from vector DB."""
+    try:
+        if not vector_db:
+            return jsonify({"error": "Vector DB not initialized"}), 503
+        
+        vector_db.delete_document(doc_id)
+        
+        return jsonify({
+            "status": "success",
+            "message": f"Document {doc_id} deleted"
+        }), 200
+        
+    except Exception as e:
+        return jsonify({"error": f"Delete failed: {str(e)}"}), 500
+
+
+@app.route("/api/summarize/<doc_id>", methods=["GET"])
+def summarize_from_vectordb(doc_id: str):
+    """
+    Summarize an indexed document using top-k chunks from vector DB.
+    
+    Query parameters:
+    - style: Summary style (default: balanced)
+    - model: Model to use (default: configured model)
+    - max_chars: Max summary length (default: configured max)
+    - temperature: LLM temperature (default: 0.2)
+    """
+    try:
+        if not vector_db:
+            return jsonify({"error": "Vector DB not initialized"}), 503
+        
+        # Get document chunks
+        chunks = vector_db.get_document_chunks(doc_id)
+        
+        if not chunks:
+            return jsonify({"error": f"Document {doc_id} not found"}), 404
+        
+        # Reconstruct document from chunks
+        full_text = "\n\n".join([chunk["text"] for chunk in chunks])
+        
+        # Get parameters
+        style = request.args.get("style", "balanced")
+        model = request.args.get("model", OPENAI_MODEL)
+        max_chars = int(request.args.get("max_chars", MAX_CHARS_FOR_SUMMARY))
+        temperature = float(request.args.get("temperature", 0.2))
+        
+        # Validate style
+        valid_styles = ["balanced", "executive", "technical", "academic", "bullets", "detailed", "structured"]
+        if style not in valid_styles:
+            return jsonify({"error": f"Invalid style. Must be one of: {', '.join(valid_styles)}"}), 400
+        
+        # Perform summarization
+        summarizer = AdvancedSummarizer(OPENAI_API_KEY)
+        result = summarizer.summarize_with_rag(
+            text=full_text,
+            model=model,
+            summary_style=style,
+            max_chars=max_chars,
+            temperature=temperature
+        )
+        
+        result["doc_id"] = doc_id
+        result["chunks_count"] = len(chunks)
+        result["source"] = "vector_db"
+        
+        return jsonify(result), 200
+        
+    except Exception as e:
+        return jsonify({"error": f"Summarization failed: {str(e)}"}), 500
 
 
 if __name__ == "__main__":
