@@ -1,9 +1,10 @@
 import csv
 import io
+import json
 from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, Response, redirect, render_template, request, send_from_directory, url_for
+from flask import Flask, Response, redirect, render_template, request, send_from_directory, url_for, jsonify
 
 from config import (
     DOWNLOAD_DIR,
@@ -17,7 +18,7 @@ from config import (
 )
 from services.drive_service import authenticate_drive, download_file, list_supported_files
 from services.parser_service import extract_text
-from services.summarizer_service import summarize_text
+from services.summarizer_service import AdvancedSummarizer
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = FLASK_SECRET_KEY
@@ -32,6 +33,7 @@ def index():
     results = []
     error = ""
     folder_id = request.form.get("folder_id", GOOGLE_DRIVE_FOLDER_ID).strip() if request.method == "POST" else GOOGLE_DRIVE_FOLDER_ID
+    summary_style = request.form.get("summary_style", "balanced") if request.method == "POST" else "balanced"
 
     if request.method == "POST":
         if not OPENAI_API_KEY:
@@ -46,6 +48,8 @@ def index():
                 if not files:
                     error = "No supported files found (.pdf, .docx, .txt)."
                 else:
+                    summarizer = AdvancedSummarizer(OPENAI_API_KEY)
+                    
                     for file_obj in files:
                         local_path = download_file(
                             drive_service=drive_service,
@@ -55,11 +59,13 @@ def index():
                         )
 
                         document_text = extract_text(local_path)
-                        summary = summarize_text(
+                        
+                        # Use advanced RAG summarizer
+                        summary_data = summarizer.summarize_with_rag(
                             text=document_text,
-                            api_key=OPENAI_API_KEY,
                             model=OPENAI_MODEL,
-                            max_chars=MAX_CHARS_FOR_SUMMARY,
+                            summary_style=summary_style,
+                            max_chars=MAX_CHARS_FOR_SUMMARY
                         )
 
                         results.append(
@@ -68,7 +74,11 @@ def index():
                                 "mime_type": file_obj["mimeType"],
                                 "drive_link": file_obj.get("webViewLink", ""),
                                 "local_link": url_for("download_local_file", filename=file_obj["name"]),
-                                "summary": summary,
+                                "summary": summary_data.get("summary"),
+                                "key_points": summary_data.get("key_points", []),
+                                "entities": summary_data.get("entities", {}),
+                                "document_type": summary_data.get("document_type"),
+                                "rag_used": summary_data.get("rag_used", False),
                             }
                         )
 
@@ -89,6 +99,7 @@ def index():
         results=results,
         error=error,
         folder_id=folder_id,
+        summary_style=summary_style,
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     )
 
@@ -125,6 +136,59 @@ def logout():
     if token_path.exists():
         token_path.unlink()
     return redirect(url_for("index"))
+
+
+@app.route("/api/summarize", methods=["POST"])
+def api_summarize():
+    """
+    API endpoint for document summarization.
+    
+    Request JSON:
+    {
+        "text": "document text",
+        "model": "gpt-4o-mini",  (optional, defaults to config value)
+        "style": "balanced",  (optional: balanced, executive, technical, academic, bullets, detailed, structured)
+        "max_chars": 12000,  (optional)
+        "temperature": 0.2  (optional)
+    }
+    
+    Returns: JSON with summary, key_points, entities, style, etc.
+    """
+    try:
+        data = request.get_json()
+        
+        if not data:
+            return jsonify({"error": "Request must be JSON"}), 400
+        
+        if not data.get("text"):
+            return jsonify({"error": "Missing 'text' field"}), 400
+        
+        # Extract parameters with defaults
+        text = data["text"]
+        model = data.get("model", OPENAI_MODEL)
+        style = data.get("style", "balanced")
+        max_chars = int(data.get("max_chars", MAX_CHARS_FOR_SUMMARY))
+        temperature = float(data.get("temperature", 0.2))
+        
+        # Validate style
+        valid_styles = ["balanced", "executive", "technical", "academic", "bullets", "detailed", "structured"]
+        if style not in valid_styles:
+            return jsonify({"error": f"Invalid style. Must be one of: {', '.join(valid_styles)}"}), 400
+        
+        # Perform summarization
+        summarizer = AdvancedSummarizer(OPENAI_API_KEY)
+        result = summarizer.summarize_with_rag(
+            text=text,
+            model=model,
+            summary_style=style,
+            max_chars=max_chars,
+            temperature=temperature
+        )
+        
+        return jsonify(result), 200
+        
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 if __name__ == "__main__":

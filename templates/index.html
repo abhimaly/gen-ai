@@ -11,14 +11,30 @@
       <div class="header-with-logout">
         <div>
           <h1>Google Drive Document Summarizer</h1>
-          <p class="subtitle">Summarize PDF, DOCX, and TXT files from a Google Drive folder.</p>
+          <p class="subtitle">Summarize PDF, DOCX, and TXT files from a Google Drive folder with AI-powered RAG.</p>
         </div>
         <a href="{{ url_for('logout') }}" class="btn-logout">Logout</a>
       </div>
 
       <form method="post" class="card">
-        <label for="folder_id">Google Drive Folder ID</label>
-        <input id="folder_id" name="folder_id" type="text" value="{{ folder_id }}" placeholder="Enter Drive folder ID" required />
+        <div class="form-group">
+          <label for="folder_id">Google Drive Folder ID</label>
+          <input id="folder_id" name="folder_id" type="text" value="{{ folder_id }}" placeholder="Enter Drive folder ID" required />
+        </div>
+        
+        <div class="form-group">
+          <label for="summary_style">Summary Style</label>
+          <select id="summary_style" name="summary_style">
+            <option value="balanced" {% if summary_style == 'balanced' %}selected{% endif %}>Balanced (default)</option>
+            <option value="executive" {% if summary_style == 'executive' %}selected{% endif %}>Executive (business-focused)</option>
+            <option value="technical" {% if summary_style == 'technical' %}selected{% endif %}>Technical (architecture & trade-offs)</option>
+            <option value="academic" {% if summary_style == 'academic' %}selected{% endif %}>Academic (research-focused)</option>
+            <option value="bullets" {% if summary_style == 'bullets' %}selected{% endif %}>Bullet Points (key highlights)</option>
+            <option value="detailed" {% if summary_style == 'detailed' %}selected{% endif %}>Detailed (comprehensive)</option>
+            <option value="structured" {% if summary_style == 'structured' %}selected{% endif %}>Structured (JSON format)</option>
+          </select>
+        </div>
+        
         <button type="submit">Fetch & Summarize</button>
       </form>
 
@@ -28,35 +44,98 @@
 
       {% if results %}
       <div class="actions">
-        <span>Generated at: {{ generated_at }}</span>
+        <span>Generated at: {{ generated_at }} | Style: <strong>{{ summary_style }}</strong></span>
         <a class="btn-link" href="{{ url_for('download_csv') }}">Download CSV Report</a>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>File Name</th>
-              <th>Type</th>
-              <th>Links</th>
-              <th>Summary</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for item in results %}
-            <tr>
-              <td>{{ item.name }}</td>
-              <td>{{ item.mime_type }}</td>
-              <td>
-                {% if item.drive_link %}
-                  <a href="{{ item.drive_link }}" target="_blank" rel="noopener noreferrer">Drive</a>
-                {% endif %}
-                <a href="{{ item.local_link }}" target="_blank" rel="noopener noreferrer">Local</a>
-              </td>
-              <td>{{ item.summary }}</td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
+      
+      <div class="results-container">
+        {% for item in results %}
+        <div class="result-card">
+          <div class="result-header">
+            <h3>{{ item.name }}</h3>
+            <span class="doc-type">{{ item.document_type }}</span>
+            <span class="mime-type">{{ item.mime_type }}</span>
+          </div>
+          
+          <div class="result-links">
+            {% if item.drive_link %}
+              <a href="{{ item.drive_link }}" target="_blank" rel="noopener noreferrer" class="link-btn">📎 Google Drive</a>
+            {% endif %}
+            <a href="{{ item.local_link }}" target="_blank" rel="noopener noreferrer" class="link-btn">📥 Download</a>
+          </div>
+          
+          <div class="result-summary">
+            <h4>Summary</h4>
+            <p>{{ item.summary }}</p>
+          </div>
+          
+          {% if item.key_points %}
+          <div class="result-keypoints">
+            <h4>Key Points</h4>
+            <ul>
+              {% for point in item.key_points %}
+              <li>{{ point }}</li>
+              {% endfor %}
+            </ul>
+          </div>
+          {% endif %}
+          
+          {% if item.entities and (item.entities.get('people') or item.entities.get('organizations') or item.entities.get('dates') or item.entities.get('numbers')) %}
+          <div class="result-entities">
+            <h4>Extracted Information</h4>
+            <div class="entities-grid">
+              {% if item.entities.people %}
+              <div class="entity-group">
+                <strong>People:</strong>
+                <span class="entity-tags">
+                  {% for person in item.entities.people %}
+                  <span class="tag">{{ person }}</span>
+                  {% endfor %}
+                </span>
+              </div>
+              {% endif %}
+              
+              {% if item.entities.organizations %}
+              <div class="entity-group">
+                <strong>Organizations:</strong>
+                <span class="entity-tags">
+                  {% for org in item.entities.organizations %}
+                  <span class="tag">{{ org }}</span>
+                  {% endfor %}
+                </span>
+              </div>
+              {% endif %}
+              
+              {% if item.entities.dates %}
+              <div class="entity-group">
+                <strong>Dates:</strong>
+                <span class="entity-tags">
+                  {% for date in item.entities.dates %}
+                  <span class="tag">{{ date }}</span>
+                  {% endfor %}
+                </span>
+              </div>
+              {% endif %}
+              
+              {% if item.entities.numbers %}
+              <div class="entity-group">
+                <strong>Numbers/Metrics:</strong>
+                <span class="entity-tags">
+                  {% for num in item.entities.numbers %}
+                  <span class="tag">{{ num }}</span>
+                  {% endfor %}
+                </span>
+              </div>
+              {% endif %}
+            </div>
+          </div>
+          {% endif %}
+          
+          <div class="result-footer">
+            <small>🤖 RAG-Enhanced Summary | Document Type: {{ item.document_type }}</small>
+          </div>
+        </div>
+        {% endfor %}
       </div>
       {% endif %}
     </div>

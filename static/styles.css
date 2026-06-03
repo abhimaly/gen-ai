@@ -130,3 +130,268 @@ td a {
 .btn-logout:hover {
   background: #c94535;
 }
+
+/* Form Improvements */
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  width: 100%;
+}
+
+.form-group label {
+  width: auto;
+  margin: 0;
+}
+
+.form-group input,
+.form-group select {
+  flex: 1;
+  min-width: 200px;
+  border: 1px solid #c9d4ea;
+  border-radius: 8px;
+  padding: 0.65rem 0.75rem;
+  font-size: 1rem;
+  font-family: inherit;
+}
+
+.form-group select {
+  cursor: pointer;
+  background-color: white;
+}
+
+.form-group select:hover {
+  border-color: #1f6fff;
+}
+
+/* Results Container */
+.results-container {
+  display: grid;
+  gap: 1.5rem;
+  margin-top: 1.5rem;
+}
+
+.result-card {
+  background: white;
+  border: 1px solid #e2e8f4;
+  border-radius: 12px;
+  padding: 1.5rem;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+  transition: box-shadow 0.2s;
+}
+
+.result-card:hover {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+
+.result-header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 1rem;
+  border-bottom: 2px solid #f0f3fa;
+  padding-bottom: 1rem;
+}
+
+.result-header h3 {
+  margin: 0;
+  flex: 1;
+  font-size: 1.2rem;
+  word-break: break-word;
+}
+
+.doc-type,
+.mime-type {
+  display: inline-block;
+  background: #e8f1ff;
+  color: #1f6fff;
+  padding: 0.4rem 0.8rem;
+  border-radius: 20px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.mime-type {
+  background: #f0f0f0;
+  color: #666;
+}
+
+.result-links {
+  display: flex;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  flex-wrap: wrap;
+}
+
+.link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: #f0f3fa;
+  color: #1f6fff;
+  border: 1px solid #d6dff0;
+  border-radius: 6px;
+  padding: 0.5rem 1rem;
+  text-decoration: none;
+  font-size: 0.9rem;
+  font-weight: 500;
+  transition: all 0.2s;
+}
+
+.link-btn:hover {
+  background: #1f6fff;
+  color: white;
+  border-color: #1f6fff;
+}
+
+.result-summary,
+.result-keypoints {
+  margin-bottom: 1.5rem;
+}
+
+.result-summary h4,
+.result-keypoints h4,
+.result-entities h4 {
+  margin: 0 0 0.75rem 0;
+  font-size: 1rem;
+  color: #1f6fff;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.result-summary p {
+  margin: 0;
+  line-height: 1.6;
+  color: #2d3748;
+}
+
+.result-keypoints ul {
+  margin: 0;
+  padding-left: 1.25rem;
+  list-style: none;
+}
+
+.result-keypoints li {
+  margin-bottom: 0.5rem;
+  color: #2d3748;
+  padding-left: 1.5rem;
+  position: relative;
+}
+
+.result-keypoints li:before {
+  content: "✓";
+  position: absolute;
+  left: 0;
+  color: #1f6fff;
+  font-weight: bold;
+}
+
+.result-entities {
+  margin-bottom: 1rem;
+  background: #f9fafc;
+  padding: 1rem;
+  border-radius: 8px;
+  border-left: 4px solid #1f6fff;
+}
+
+.entities-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 1rem;
+}
+
+.entity-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.entity-group strong {
+  color: #1f6fff;
+  font-size: 0.9rem;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+.entity-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.tag {
+  display: inline-block;
+  background: white;
+  border: 1px solid #d6dff0;
+  color: #2d3748;
+  padding: 0.35rem 0.75rem;
+  border-radius: 20px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+
+.tag:hover {
+  background: #e8f1ff;
+  border-color: #1f6fff;
+}
+
+.result-footer {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid #e2e8f4;
+  color: #718096;
+  font-size: 0.85rem;
+}
+
+/* Responsive Design */
+@media (max-width: 768px) {
+  .container {
+    margin: 1rem auto;
+    padding: 0 0.75rem 1.5rem;
+  }
+
+  h1 {
+    font-size: 1.4rem;
+  }
+
+  .card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .form-group {
+    width: 100%;
+  }
+
+  .form-group input,
+  .form-group select {
+    min-width: auto;
+  }
+
+  button,
+  .btn-link {
+    width: 100%;
+  }
+
+  .result-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .result-header h3 {
+    width: 100%;
+  }
+
+  .doc-type,
+  .mime-type {
+    margin-bottom: 0.5rem;
+  }
+
+  .entities-grid {
+    grid-template-columns: 1fr;
+  }
+}
